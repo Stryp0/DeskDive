@@ -57,26 +57,22 @@ fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> Result<(), De
     }])
 }
 
-fn absolute(pixel: i32, origin: i32, extent: u32) -> Result<i32, DesktopError> {
-    let offset = i64::from(pixel) - i64::from(origin);
-    if !(0..i64::from(extent)).contains(&offset) {
+pub(super) fn move_to(x: i32, y: i32) -> Result<(), DesktopError> {
+    // SetCursorPos takes exact physical pixels in a per-monitor-aware
+    // context. SendInput's absolute fraction is not reliable for this: how
+    // the system maps it across a scaled desktop varies (it is virtualized
+    // on some configurations), while SetCursorPos under this guard is exact.
+    let _pixels = gdi::PhysicalPixels::enter().map_err(backend)?;
+    let workspace = gdi::workspace().map_err(backend)?;
+    if !workspace.contains(x, y) {
         return Err(DesktopError::InvalidInput(format!(
-            "Screen coordinate {pixel}"
+            "Screen coordinate {x},{y}"
         )));
     }
-    // SendInput quantizes an unsigned 16-bit axis into pixel bins. Aim
-    // at the center of the target pixel, including on negative-origin screens.
-    Ok(((2 * offset + 1) * 32768 / i64::from(extent)) as i32)
-}
-
-pub(super) fn move_to(x: i32, y: i32) -> Result<(), DesktopError> {
-    let bounds = gdi::workspace().map_err(backend)?;
-    mouse(
-        absolute(x, bounds.x, bounds.width)?,
-        absolute(y, bounds.y, bounds.height)?,
-        0,
-        MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
-    )
+    if unsafe { SetCursorPos(x, y) } == 0 {
+        return Err(backend(io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 pub(super) fn button(button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
@@ -404,19 +400,6 @@ pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn virtual_screen_pixels_round_trip_through_sendinput() {
-        let origin = -2560;
-        for extent in [1_u32, 1920, 2560 + 3840] {
-            for offset in 0..extent {
-                let axis = absolute(origin + offset as i32, origin, extent).unwrap();
-                assert_eq!((axis as u32 * extent) >> 16, offset);
-            }
-            assert!(absolute(origin - 1, origin, extent).is_err());
-            assert!(absolute(origin + extent as i32, origin, extent).is_err());
-        }
-    }
 
     #[test]
     fn injected_flags_and_own_marker_each_identify_synthetic_events() {

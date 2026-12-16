@@ -194,6 +194,7 @@ impl Driver for Win32Desktop {
     }
 
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+        let _pixels = PhysicalPixels::enter().map_err(backend)?;
         let mut point = POINT::default();
         unsafe {
             if GetPhysicalCursorPos(&mut point) == 0 {
