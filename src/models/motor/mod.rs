@@ -148,7 +148,12 @@ impl Grounder {
                 };
                 location
             } else {
-                return Ok(missing());
+                return Err(ModelError::Unavailable(
+                    "No grounding adapter for query targets. Select an \
+                     \"openai-grounding\" or \"vla-msgpack\" motor profile with \
+                     --config, or pass explicit point coordinates."
+                        .into(),
+                ));
             };
             events.push(MotorEvent::Target {
                 observation_id: obs.observation_id,

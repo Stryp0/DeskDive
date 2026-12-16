@@ -273,12 +273,21 @@ fn blocked(state: SessionState) -> Value {
     json!({"code":-32001,"message":message,"data":{"state":state}})
 }
 
-fn control_error(err: ControlError) -> Value {
+/// Structural request failures stay JSON-RPC errors; execution failures are
+/// ordinary tool outcomes reported with `isError`. Reporting execution
+/// failures as JSON-RPC errors makes strict clients drop and reopen the
+/// stdio connection, which discards the session and invalidates every
+/// envelope the caller still holds.
+fn failure(err: ControlError) -> Result<Value, Value> {
     match err {
-        ControlError::Blocked(state) => blocked(state),
-        ControlError::InvalidRequest(reason) => error(-32602, reason),
-        _ => error(-32000, err.to_string()),
+        ControlError::Blocked(state) => Err(blocked(state)),
+        ControlError::InvalidRequest(reason) => Err(error(-32602, reason)),
+        err => Ok(failed(err)),
     }
+}
+
+fn failed(reason: impl std::fmt::Display) -> Value {
+    tool_result(json!({"status":"failed","reason":reason.to_string()}), true)
 }
 
 fn tool_result(data: Value, failed: bool) -> Value {
@@ -316,28 +325,41 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             if args != json!({}) {
                 return Err(error(-32602, "This tool takes no arguments"));
             }
-            if name == "session_stop" {
-                control.stop().await.map_err(control_error)?;
+            if name == "session_stop"
+                && let Err(err) = control.stop().await
+            {
+                return failure(err);
             }
-            if name == "session_resume" {
-                control.resume().await.map_err(control_error)?;
+            if name == "session_resume"
+                && let Err(err) = control.resume().await
+            {
+                return failure(err);
             }
-            let status = control.status().await.map_err(control_error)?;
+            let status = match control.status().await {
+                Ok(status) => status,
+                Err(err) => return failure(err),
+            };
             return Ok(tool_result(json!(status), false));
         }
         "desktop_observe" | "desktop_act" | "overlay_annotate" => {}
         _ => return Err(error(-32602, "Unknown tool")),
     }
 
-    let status = control.status().await.map_err(control_error)?;
+    let status = match control.status().await {
+        Ok(status) => status,
+        Err(err) => return failure(err),
+    };
     if control::blocked(status.state) {
         return Err(blocked(status.state));
     }
     let (header, update) = match name {
         "desktop_observe" => {
             let capture = capture_params(args)?;
-            let observation = control.observe(capture).await.map_err(control_error)?;
-            return screenshot(envelope(&status), observation).await;
+            let observation = match control.observe(capture).await {
+                Ok(observation) => observation,
+                Err(err) => return failure(err),
+            };
+            return Ok(screenshot(envelope(&status), observation).await);
         }
         "desktop_act" => {
             let act: Act = params(args)?;
@@ -361,10 +383,10 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             )
         }
     };
-    let outcome = control
-        .submit(header, update)
-        .await
-        .map_err(control_error)?;
+    let outcome = match control.submit(header, update).await {
+        Ok(outcome) => outcome,
+        Err(err) => return failure(err),
+    };
     let data = match outcome {
         ResultMsg::Executed { receipt, timings } => json!({
             "status":"executed", "observation_id":receipt.observation_id,
@@ -385,7 +407,10 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             current_generation,
             current_revision,
         } => {
-            let status = control.status().await.map_err(control_error)?;
+            let status = match control.status().await {
+                Ok(status) => status,
+                Err(err) => return failure(err),
+            };
             if let Some(review_id) = status.review_id {
                 return Ok(tool_result(
                     json!({"status":"reviewing","review_id":review_id,"reason":reason}),
@@ -406,17 +431,20 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
     Ok(tool_result(data, false))
 }
 
-async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Value, Value> {
+async fn screenshot(mut header: Envelope, observation: Observation) -> Value {
     let frame = observation.frame;
     let (width, height) = frame.dimensions();
-    let data = tokio::task::spawn_blocking(move || {
+    let encoded = tokio::task::spawn_blocking(move || {
         let mut png = Vec::new();
         PngEncoder::new(&mut png).write_image(&frame, width, height, ExtendedColorType::Rgba8)?;
         Ok::<_, image::ImageError>(STANDARD.encode(png))
     })
-    .await
-    .map_err(|_| error(-32603, "Image encoder unavailable"))?
-    .map_err(|err| error(-32603, err.to_string()))?;
+    .await;
+    let data = match encoded {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => return failed(format!("PNG encode failed: {err}")),
+        Err(_) => return failed("Image encoder unavailable"),
+    };
     header.observation_id = Some(observation.observation_id);
     // Omit structuredContent on image-bearing responses: clients such as Codex
     // CLI serialize structuredContent alone and drop the sibling image block.
@@ -430,13 +458,13 @@ async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Va
         "width": width,
         "height": height,
     });
-    Ok(json!({
+    json!({
         "content": [
             {"type": "text", "text": meta.to_string()},
             {"type": "image", "mimeType": "image/png", "data": data},
         ],
         "isError": false,
-    }))
+    })
 }
 
 #[cfg(test)]
